@@ -25,8 +25,7 @@ import java.util.stream.Collectors;
 @RequestMapping("/api/ai")
 public class AIController {
 
-    @Value("${openai.api.key:}")
-    private String apiKey;
+    @Autowired private Bookmyshow2.config.AiConfig aiConfig;
 
     @Autowired private OpenAIService openAIService;
     @Autowired private AgentService agentService;
@@ -36,6 +35,16 @@ public class AIController {
     @Autowired private MovieRepository movieRepo;
 
     private final ObjectMapper mapper = new ObjectMapper();
+
+    // ── Provider status ─────────────────────────────────────────────────────
+    // Lets the UI show which model is actually answering instead of a
+    // hard-coded badge that silently goes stale when the provider changes.
+    @GetMapping("/status")
+    public ResponseEntity<?> status() {
+        return ResponseEntity.ok(Map.of(
+                "online", aiConfig.isConfigured(),
+                "label",  aiConfig.label()));
+    }
 
     // ── Level-3 Agentic AI ──────────────────────────────────────────────────
     @PostMapping("/agent")
@@ -52,18 +61,22 @@ public class AIController {
         }
     }
 
-    // ── Whisper Speech-to-Text ─────────────────────────────────────────
-    private static final String WHISPER_URL    = "https://api.openai.com/v1/audio/transcriptions";
-    private static final String OPENAI_CHAT_URL = "https://api.openai.com/v1/chat/completions";
+    // ── Speech-to-Text (Whisper on OpenAI, whisper-large-v3 on Groq) ───
     private final RestTemplate voiceRT = new RestTemplate();
 
     @PostMapping("/transcribe")
     public ResponseEntity<?> transcribe(@RequestParam("audio") MultipartFile audio) {
-        if (apiKey == null || apiKey.isBlank())
-            return ResponseEntity.ok(Map.of("text", ""));
+        // Previously this returned 200 with an empty transcript when no key was
+        // configured. The client cannot tell that apart from genuinely silent
+        // audio, so it told the user to "speak louder" while the real problem
+        // was a missing or unusable credential. Report the real cause instead.
+        if (!aiConfig.isConfigured())
+            return ResponseEntity.status(503).body(Map.of(
+                    "error", "speech-to-text is not configured on the server",
+                    "text", ""));
         try {
             HttpHeaders headers = new HttpHeaders();
-            headers.setBearerAuth(apiKey);
+            headers.setBearerAuth(aiConfig.getApiKey());
             headers.setContentType(MediaType.MULTIPART_FORM_DATA);
 
             String filename = "audio." + getExtension(audio.getContentType());
@@ -72,12 +85,12 @@ public class AIController {
             };
 
             MultiValueMap<String, Object> body = new LinkedMultiValueMap<>();
-            body.add("model", "whisper-1");
+            body.add("model", aiConfig.whisperModel());
             body.add("language", "en");
             body.add("file", audioResource);
 
             ResponseEntity<String> resp = voiceRT.postForEntity(
-                WHISPER_URL, new HttpEntity<>(body, headers), String.class);
+                aiConfig.transcriptionUrl(), new HttpEntity<>(body, headers), String.class);
 
             com.fasterxml.jackson.databind.JsonNode root = mapper.readTree(resp.getBody());
             String text = root.path("text").asText("").trim();
@@ -97,8 +110,8 @@ public class AIController {
 
     @PostMapping("/voice")
     public ResponseEntity<?> voice(@RequestBody Map<String, Object> request) {
-        if (apiKey == null || apiKey.isBlank())
-            return ResponseEntity.ok(Map.of("reply", "OpenAI API key not configured."));
+        if (!aiConfig.isConfigured())
+            return ResponseEntity.status(503).body(Map.of("reply", "AI service is not configured on the server."));
         try {
             @SuppressWarnings("unchecked")
             List<Map<String, Object>> messages =
@@ -108,20 +121,20 @@ public class AIController {
 
             HttpHeaders headers = new HttpHeaders();
             headers.setContentType(MediaType.APPLICATION_JSON);
-            headers.setBearerAuth(apiKey);
+            headers.setBearerAuth(aiConfig.getApiKey());
 
             List<Map<String, Object>> openAiMessages = new ArrayList<>();
             openAiMessages.add(Map.of("role", "system", "content", system));
             openAiMessages.addAll(messages);
 
             Map<String, Object> body = new java.util.LinkedHashMap<>();
-            body.put("model", "gpt-4o-mini");
+            body.put("model", aiConfig.chatModel());
             body.put("messages", openAiMessages);
             body.put("temperature", 0.85);
             body.put("max_tokens", 150);
 
             ResponseEntity<String> resp = voiceRT.postForEntity(
-                OPENAI_CHAT_URL, new HttpEntity<>(body, headers), String.class);
+                aiConfig.chatUrl(), new HttpEntity<>(body, headers), String.class);
 
             com.fasterxml.jackson.databind.JsonNode root = mapper.readTree(resp.getBody());
             String reply = root.path("choices").get(0).path("message").path("content").asText("...");

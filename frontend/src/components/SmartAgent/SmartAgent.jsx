@@ -73,6 +73,7 @@ export default function SmartAgent() {
   const [steps,      setSteps]      = useState([]);
   const [userName,   setUserName]   = useState('');
   const [audioLevel, setAudioLevel] = useState(0);
+  const [provider,   setProvider]   = useState('Voice AI');
 
   const statusRef    = useRef('idle');
   const userNameRef  = useRef('');
@@ -91,6 +92,14 @@ export default function SmartAgent() {
   useEffect(() => { userNameRef.current = userName; }, [userName]);
   useEffect(() => { bottomRef.current?.scrollIntoView({ behavior: 'smooth' }); }, [messages, steps]);
   useEffect(() => { window.speechSynthesis.onvoiceschanged = () => {}; }, []);
+  // Ask the server which model is actually answering, so the status line
+  // can't go stale when the provider changes.
+  useEffect(() => {
+    fetch(`${API_BASE}/status`)
+      .then(r => r.ok ? r.json() : null)
+      .then(d => { if (d?.label) setProvider(d.label); })
+      .catch(() => {});
+  }, []);
   useEffect(() => () => stopRecordingCleanup(), []);
 
   // Greeting on first open
@@ -184,7 +193,19 @@ export default function SmartAgent() {
       const fd = new FormData();
       fd.append('audio', blob, 'recording.webm');
       const res  = await fetch(`${API_BASE}/transcribe`, { method: 'POST', body: fd });
-      const data = await res.json();
+      const data = await res.json().catch(() => ({}));
+
+      // A server-side failure (missing key, exhausted quota, provider down)
+      // is not the user mumbling — say what actually went wrong.
+      if (!res.ok || data.error) {
+        const m = data.error
+          ? `Voice input is unavailable: ${data.error}. You can type instead.`
+          : 'Voice input is unavailable right now. You can type instead.';
+        pushAssistantMsg(m, 'text', {});
+        doSpeak(m);
+        return;
+      }
+
       const text = data.text?.trim() || '';
       if (text) {
         send(text);
@@ -334,7 +355,7 @@ export default function SmartAgent() {
               <div className="nova-status-row">
                 {status === 'speaking'
                   ? <span className="nova-sound-bars">{[1,2,3,4,5].map(i=><span key={i} className="nova-bar"/>)}</span>
-                  : <><span className="nova-online-dot"/><span>{isBusy ? statusText : (userName ? `Hi, ${userName}!` : 'Online · GPT-4o + Whisper')}</span></>
+                  : <><span className="nova-online-dot"/><span>{isBusy ? statusText : (userName ? `Hi, ${userName}!` : `Online · ${provider}`)}</span></>
                 }
               </div>
             </div>
